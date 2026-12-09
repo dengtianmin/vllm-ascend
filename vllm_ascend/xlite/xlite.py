@@ -1407,6 +1407,25 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
             layers, "self_attn.in_proj_qkvbfg_a.weight", kda_mask, slices
         ).items():
             setattr(xlite_model, slot, weights)
+        # Fused single-GEMM slot: the per-rank MergedColumnParallelLinear weight is
+        # already the contiguous [q|k|v|b|f_a|g_a] row range; bind it whole so the C++
+        # forward runs one GEMM + SplitCol instead of six skinny GEMMs (the N=lh/hd
+        # tails are launch-bound at decode batch sizes). A/B kill-switch:
+        # XLITE_DISABLE_KDA_FUSED=1 on the server keeps the legacy six-GEMM path.
+        # Defensive: older wheels lack the slot; fall back to the sliced bindings.
+        try:
+            self.init_matmul_weights(
+                layers,
+                "linear_in_proj_qkvbfg_a",
+                "self_attn.in_proj_qkvbfg_a",
+                mask=kda_mask,
+                quantized=False,
+            )
+        except (AttributeError, TypeError):
+            logger.warning_once(
+                "xlite: fused linear_in_proj_qkvbfg_a slot unavailable on this wheel; "
+                "keeping legacy six-GEMM KDA projections"
+            )
         for xlite_prefix, source in (
             ("linear_f_b_proj", "self_attn.f_b_proj"),
             ("linear_g_b_proj", "self_attn.g_b_proj"),
